@@ -210,7 +210,7 @@
   <div style="font-size:34px">🔒</div>
   <div style="font-weight:800">コース表 編集にログイン</div>
   <div id="loginForm" class="loginform" style="display:none">
-    <input type="email" id="loginEmail" inputmode="email" autocapitalize="off" autocorrect="off" autocomplete="username" placeholder="メールアドレス">
+    <input type="text" id="loginEmail" autocapitalize="off" autocorrect="off" autocomplete="username" placeholder="メールアドレス または 電話番号">
     <input type="password" id="loginPass" autocomplete="current-password" placeholder="パスワード">
     <button class="btn primary" id="loginBtn">ログイン</button>
     <button id="resetBtn" class="linkbtn" type="button">パスワードを忘れた場合</button>
@@ -312,15 +312,31 @@ const COLORS = ['#FF7A29', '#4FA88D', '#4C8DFF', '#E8B84B', '#E85D4E', '#9B7EDE'
 
 /* ==== ログイン（Firebase メール認証）：ログインするまでデータは一切取得しない ==== */
 const AUTH_ERR = {
-  'auth/invalid-credential': 'メールアドレスかパスワードが違います',
+  'auth/invalid-credential': 'メールアドレス（電話番号）かパスワードが違います',
   'auth/invalid-login-credentials': 'メールアドレスかパスワードが違います',
   'auth/wrong-password': 'メールアドレスかパスワードが違います',
-  'auth/user-not-found': 'このメールアドレスは登録されていません',
+  'auth/user-not-found': 'このメールアドレス（電話番号）は登録されていません',
   'auth/invalid-email': 'メールアドレスの形式が正しくありません',
   'auth/user-disabled': 'このアカウントは使えなくなっています',
   'auth/too-many-requests': '失敗が続いたため一時的にロックされています。しばらくしてからお試しください',
   'auth/network-request-failed': '通信に失敗しました。電波の良い場所でもう一度お試しください',
 };
+/* ログインID：メールアドレス または 電話番号（電話番号は「09012345678@daybreak.invalid」として登録） */
+const PHONE_DOMAIN = 'daybreak.invalid';
+function toHalfWidth(v) { return String(v || '').replace(/[！-～]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0)).replace(/[ー−‐―]/g, '-').replace(/　/g, ' '); }
+function toLoginId(v) {
+  v = toHalfWidth(v).trim();
+  if (!v) return null;
+  if (v.includes('@')) return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v) ? v.toLowerCase() : null;
+  const d = v.replace(/[^0-9]/g, '');
+  return /^0\d{9,10}$/.test(d) ? `${d}@${PHONE_DOMAIN}` : null;
+}
+function isPhoneId(email) { return String(email || '').toLowerCase().endsWith('@' + PHONE_DOMAIN); }
+function displayLoginId(email) {
+  if (!isPhoneId(email)) return email || '';
+  const d = email.split('@')[0];
+  return d.length === 11 ? `${d.slice(0, 3)}-${d.slice(3, 7)}-${d.slice(7)}` : d.length === 10 ? `${d.slice(0, 2)}-${d.slice(2, 6)}-${d.slice(6)}` : d;
+}
 const authMsg = e => AUTH_ERR[e && e.code] || ('ログインできませんでした（' + ((e && e.code) || e) + '）');
 function showLoginPane(which, msg) {
   const ls = document.getElementById('lockscreen');
@@ -329,9 +345,11 @@ function showLoginPane(which, msg) {
   if (which === 'loginForm') document.getElementById('loginErr').textContent = msg || '';
 }
 async function doLogin() {
-  const email = document.getElementById('loginEmail').value.trim(), pass = document.getElementById('loginPass').value;
+  const raw = document.getElementById('loginEmail').value, pass = document.getElementById('loginPass').value;
   const err = document.getElementById('loginErr'), btn = document.getElementById('loginBtn');
-  if (!email || !pass) { err.textContent = 'メールアドレスとパスワードを入れてください'; return; }
+  if (!raw.trim() || !pass) { err.textContent = 'メールアドレス（または電話番号）とパスワードを入れてください'; return; }
+  const email = toLoginId(raw);
+  if (!email) { err.textContent = 'メールアドレスか電話番号（例：090-1234-5678）の形で入れてください'; return; }
   btn.disabled = true; btn.textContent = 'ログイン中…'; err.textContent = '';
   try { await auth.signInWithEmailAndPassword(email, pass); }
   catch (e) { err.textContent = authMsg(e); }
@@ -340,8 +358,11 @@ async function doLogin() {
 document.getElementById('loginBtn').onclick = doLogin;
 document.getElementById('loginPass').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
 document.getElementById('resetBtn').onclick = async () => {
-  const email = document.getElementById('loginEmail').value.trim(), err = document.getElementById('loginErr');
-  if (!email) { err.textContent = '先にメールアドレスを入れてから押してください'; return; }
+  const raw = document.getElementById('loginEmail').value, err = document.getElementById('loginErr');
+  if (!raw.trim()) { err.textContent = '先にメールアドレスを入れてから押してください'; return; }
+  const email = toLoginId(raw);
+  if (!email) { err.textContent = 'メールアドレスの形で入れてください'; return; }
+  if (isPhoneId(email)) { err.textContent = '電話番号のアカウントは、管理者にパスワードの再設定を頼んでください'; return; }
   try { await auth.sendPasswordResetEmail(email); err.textContent = 'パスワード再設定のメールを送りました'; }
   catch (e) { err.textContent = authMsg(e); }
 };
@@ -1407,7 +1428,7 @@ function openAccessList() {
     return `<div class="card" style="cursor:pointer;display:block" data-pid="${p.id}">
       <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
         <div class="name">${esc(p.label || '（名前なし）')}</div>
-        <span style="font-size:12.5px;font-weight:700;color:var(--sub)">${p.email ? esc(p.email) : '（メール未設定・無効）'}</span>
+        <span style="font-size:12.5px;font-weight:700;color:var(--sub)">${p.email ? esc(displayLoginId(p.email)) : '（ログインID未設定・無効）'}</span>
       </div>
       <div style="font-size:12px;color:var(--sub);margin-top:4px;line-height:1.6">${names.length ? names.join('、') : '閲覧できるコースが未選択です'}</div>
     </div>`;
@@ -1415,8 +1436,8 @@ function openAccessList() {
   openModal(`
     <div class="modal-head"><h2>閲覧できるコースの制限</h2><button class="closebtn" onclick="closeModal()">✕</button></div>
     <div class="modal-body">
-      <div class="hint">ここに登録したログイン用メールアドレスで viewer にログインした人は、選んだコースだけ閲覧できます（他のコースはタブに表示されますが「閲覧権限がありません」となり、検索タブも使えません）。<br>
-      ここに登録していないアカウントは、全コースを閲覧できます。アカウント自体の追加は Firebase コンソールの Authentication で行います。</div>
+      <div class="hint">ここに登録した電話番号（またはメールアドレス）で viewer にログインした人は、選んだコースだけ閲覧できます（他のコースはタブに表示されますが「閲覧権限がありません」となり、検索タブも使えません）。<br>
+      ここに登録していないアカウントは、全コースを閲覧できます。アカウント自体の追加は Firebase コンソールの Authentication で行います（電話番号のアカウントは「09012345678@daybreak.invalid」の形で追加）。</div>
       ${rows || '<div class="empty">まだ登録されていません。</div>'}
       <div class="modal-actions"><span></span><div class="right"><button class="btn ghost" onclick="closeModal()">閉じる</button><button class="btn primary" id="addAccessBtn">＋ 追加</button></div></div>
     </div>`);
@@ -1435,7 +1456,7 @@ function openAccessEdit(pass) {
     <div class="modal-head"><h2>${pass ? 'コースの制限を編集' : 'コースの制限を追加'}</h2><button class="closebtn" onclick="closeModal()">✕</button></div>
     <div class="modal-body">
       <div class="field"><span class="lb">名前（管理用・例：飯干さん用）</span><input type="text" id="aLabel" value="${pass ? esc(pass.label||'') : ''}" placeholder="例：飯干さん用"></div>
-      <div class="field"><span class="lb">ログイン用メールアドレス</span><input type="email" inputmode="email" id="aEmail" autocapitalize="off" autocorrect="off" value="${pass ? esc(pass.email || '') : ''}" placeholder="例：iiboshi@example.jp"></div>
+      <div class="field"><span class="lb">ログインに使う電話番号 または メールアドレス</span><input type="text" id="aEmail" autocapitalize="off" autocorrect="off" value="${pass ? esc(displayLoginId(pass.email || '')) : ''}" placeholder="例：090-1234-5678"></div>
       <div class="field"><span class="lb">閲覧できるコース（複数選択可）</span>${groups || '<div class="empty">コースがありません。</div>'}</div>
       <div id="aConfirm"></div>
       <div class="modal-actions">
@@ -1451,10 +1472,10 @@ function openAccessEdit(pass) {
   document.getElementById('backAccessBtn').onclick = openAccessList;
   document.getElementById('saveAccessBtn').onclick = async () => {
     const label = document.getElementById('aLabel').value.trim();
-    const email = document.getElementById('aEmail').value.trim().toLowerCase();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { toast('メールアドレスの形が正しくありません'); return; }
+    const email = toLoginId(document.getElementById('aEmail').value);
+    if (!email) { toast('電話番号（例：090-1234-5678）かメールアドレスの形で入れてください'); return; }
     if (email === ADMIN_EMAIL.toLowerCase()) { toast('管理者のアカウントは制限できません'); return; }
-    if (accessPasses.some(p => (p.email || '').toLowerCase() === email && (!pass || p.id !== pass.id))) { toast('このメールアドレスは既に登録されています'); return; }
+    if (accessPasses.some(p => (p.email || '').toLowerCase() === email && (!pass || p.id !== pass.id))) { toast('この電話番号（メールアドレス）は既に登録されています'); return; }
     if (!selected.size) { toast('閲覧できるコースを1つ以上選んでください'); return; }
     const entry = { id: pass ? pass.id : uid(), label, email, courseIds: [...selected] };
     const list = pass ? accessPasses.map(p => p.id === pass.id ? entry : p) : [...accessPasses, entry];
@@ -1864,7 +1885,7 @@ auth.onAuthStateChanged(async user => {
   if (!user) { currentUser = null; showLoginPane('loginForm'); return; }
   if ((user.email || '').toLowerCase() !== ADMIN_EMAIL.toLowerCase()) {
     currentUser = null;
-    document.getElementById('noAdminEmail').textContent = user.email || '';
+    document.getElementById('noAdminEmail').textContent = displayLoginId(user.email);
     showLoginPane('noAdmin'); return;
   }
   currentUser = user;
