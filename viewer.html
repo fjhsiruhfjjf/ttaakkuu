@@ -313,7 +313,7 @@ document.getElementById('resetBtn').onclick = async () => {
   catch (e) { err.textContent = authMsg(e); }
 };
 function clearLocalData() {
-  ['cm_view_cache_v2', 'cm_view_ops_v1', 'cm_view_access', 'cm_view_unlocked_at'].forEach(k => { try { localStorage.removeItem(k); } catch (e) {} });
+  ['cm_view_cache_v2', 'cm_view_ops_v1', 'cm_view_access', 'cm_view_unlocked_at', 'cm_photo_urls_v1'].forEach(k => { try { localStorage.removeItem(k); } catch (e) {} });
 }
 async function doLogout() {
   clearLocalData();
@@ -322,14 +322,54 @@ async function doLogout() {
   location.reload();
 }
 
-/* 写真：ログインした人だけが取得できる（ストレージの直接URLは使わない） */
-const photoUrlCache = {};
-function hydratePhoto(img) {
+/* 写真：ログインした人だけが取得できる（ストレージの直接URLは使わない）
+   通信を減らす工夫：
+   ・一覧には小さいサムネイル（…_t.jpg）を使い、大きい写真は拡大表示の時だけ読む
+   ・写真のアドレスはスマホに覚えておき、開くたびに取りに行かない
+   ・写真そのものは「1年間手元に残してよい」設定で保存しているので、2回目以降はスマホから表示される
+   ・画面に近づいた写真だけ読み込む */
+const PHOTO_URL_KEY = 'cm_photo_urls_v1';
+let photoUrlStore = {};
+try { photoUrlStore = JSON.parse(localStorage.getItem(PHOTO_URL_KEY) || '{}') || {}; } catch (e) { photoUrlStore = {}; }
+const photoUrlInflight = {};
+let photoUrlSaveTimer = null;
+function savePhotoUrlStore() {
+  clearTimeout(photoUrlSaveTimer);
+  photoUrlSaveTimer = setTimeout(() => {
+    try { localStorage.setItem(PHOTO_URL_KEY, JSON.stringify(photoUrlStore)); }
+    catch (e) { photoUrlStore = {}; try { localStorage.removeItem(PHOTO_URL_KEY); } catch (e2) {} }
+  }, 600);
+}
+function forgetPhotoUrl(path) { delete photoUrlStore[path]; savePhotoUrlStore(); }
+function getPhotoUrl(path) {
+  if (photoUrlStore[path]) return Promise.resolve({ url: photoUrlStore[path], cached: true });
+  if (!photoUrlInflight[path]) {
+    photoUrlInflight[path] = storage.ref(path).getDownloadURL()
+      .then(url => { photoUrlStore[path] = url; savePhotoUrlStore(); delete photoUrlInflight[path]; return url; },
+            e => { delete photoUrlInflight[path]; throw e; });
+  }
+  return photoUrlInflight[path].then(url => ({ url, cached: false }));
+}
+function loadPhoto(img, retried) {
   const path = img.getAttribute('data-photo');
-  if (!path || img.dataset.loading) return;
-  img.dataset.loading = '1';
-  const p = photoUrlCache[path] || (photoUrlCache[path] = storage.ref(path).getDownloadURL());
-  p.then(url => { img.src = url; }).catch(() => { delete photoUrlCache[path]; img.dispatchEvent(new Event('error')); });
+  if (!path) return;
+  getPhotoUrl(path).then(({ url, cached }) => {
+    const probe = new Image();
+    probe.onload = () => { img.src = url; };
+    probe.onerror = () => {
+      if (cached && !retried) { forgetPhotoUrl(path); loadPhoto(img, true); }   // 写真が入れ替わっていたら取り直す
+      else img.dispatchEvent(new Event('error'));
+    };
+    probe.src = url;
+  }).catch(() => img.dispatchEvent(new Event('error')));
+}
+const photoObserver = ('IntersectionObserver' in window)
+  ? new IntersectionObserver(entries => entries.forEach(e => { if (e.isIntersecting) { photoObserver.unobserve(e.target); loadPhoto(e.target); } }), { rootMargin: '400px' })
+  : null;
+function hydratePhoto(img) {
+  if (!img.getAttribute('data-photo') || img.dataset.watch) return;
+  img.dataset.watch = '1';
+  if (photoObserver) photoObserver.observe(img); else loadPhoto(img);
 }
 new MutationObserver(muts => {
   if (!currentUser) return;
@@ -339,6 +379,11 @@ new MutationObserver(muts => {
     n.querySelectorAll && n.querySelectorAll('img[data-photo]').forEach(hydratePhoto);
   }));
 }).observe(document.body, { childList: true, subtree: true });
+function thumbPath(custId, photoId) { return photoId === '__legacy__' ? null : `course-photos/${custId}__${photoId}_t.jpg`; }
+// 一覧・詳細用：サムネイルがあればサムネイル、なければ元の写真
+function smallPhotoPath(cu, photoId) {
+  return (cu.photoThumbs || []).includes(photoId) ? thumbPath(cu.id, photoId) : storagePath(cu.id, photoId);
+}
 
 /* 閲覧範囲：full=全コース / limited=選ばれたコースのみ（editorの🔑で、ログイン用メールアドレスごとに登録） */
 const ACCESS_DOC_ID = '_access';
@@ -588,7 +633,7 @@ async function renderList() {
     if (!results.length) { list.innerHTML = `<div class="empty">該当する得意先が見つかりません。</div>`; return; }
     list.innerHTML = results.map(cu => `
       <div class="card" onclick="openSheet('${cu.id}')">
-        ${cu.hasPhoto || (cu.photos && cu.photos.length) ? `<div class="thumbwrap"><img class="thumb" data-photo="${storagePath(cu.id, customerPhotoIds(cu)[0])}" onclick="event.stopPropagation();openLightbox('${cu.id}')" onerror="this.parentElement.remove()">${customerPhotoIds(cu).length>1?`<span class="thumbcount">${customerPhotoIds(cu).length}</span>`:''}</div>` : ''}
+        ${cu.hasPhoto || (cu.photos && cu.photos.length) ? `<div class="thumbwrap"><img class="thumb" data-photo="${smallPhotoPath(cu, customerPhotoIds(cu)[0])}" loading="lazy" decoding="async" onclick="event.stopPropagation();openLightbox('${cu.id}')" onerror="this.parentElement.remove()">${customerPhotoIds(cu).length>1?`<span class="thumbcount">${customerPhotoIds(cu).length}</span>`:''}</div>` : ''}
         <div class="info">
           <div class="name">${esc(cu.name)}</div>
           ${cu.address ? `<div class="addr">${esc(cu.address)}</div>` : ''}
@@ -625,7 +670,7 @@ async function renderList() {
     return `
     <div class="card${op.cls}${tm.cls}" onclick="cardTap('${cu.id}')">
       <div class="num">${i + 1}</div>
-      ${cu.hasPhoto || (cu.photos && cu.photos.length) ? `<div class="thumbwrap"><img class="thumb" data-photo="${storagePath(cu.id, customerPhotoIds(cu)[0])}" onclick="event.stopPropagation();openLightbox('${cu.id}')" onerror="this.parentElement.remove()">${customerPhotoIds(cu).length>1?`<span class="thumbcount">${customerPhotoIds(cu).length}</span>`:''}</div>` : ''}
+      ${cu.hasPhoto || (cu.photos && cu.photos.length) ? `<div class="thumbwrap"><img class="thumb" data-photo="${smallPhotoPath(cu, customerPhotoIds(cu)[0])}" loading="lazy" decoding="async" onclick="event.stopPropagation();openLightbox('${cu.id}')" onerror="this.parentElement.remove()">${customerPhotoIds(cu).length>1?`<span class="thumbcount">${customerPhotoIds(cu).length}</span>`:''}</div>` : ''}
       <div class="info">
         <div class="name">${esc(cu.name)}</div>
         <div class="badges">
@@ -674,7 +719,7 @@ function openSheet(custId) {
   document.getElementById('sheetName').textContent = cu.name;
   const photoIds = customerPhotoIds(cu);
   const photoHtml = photoIds.length
-    ? `<div class="photostrip">${photoIds.map(pid => `<img data-photo="${storagePath(cu.id, pid)}" onclick="openLightbox('${cu.id}')" onerror="this.style.display='none'">`).join('')}</div>`
+    ? `<div class="photostrip">${photoIds.map(pid => `<img data-photo="${smallPhotoPath(cu, pid)}" decoding="async" onclick="openLightbox('${cu.id}')" onerror="this.style.display='none'">`).join('')}</div>`
     : `<div class="photo-ph">写真なし</div>`;
   const typeBlocks = WASTE_TYPES.flatMap(w =>
     getAssignments(cu, w.key).map(raw => {
