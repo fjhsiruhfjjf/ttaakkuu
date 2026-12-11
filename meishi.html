@@ -254,9 +254,9 @@ details.raw pre{white-space:pre-wrap;background:var(--bg2);padding:10px;border-r
    ・文字起こし: Google Gemini API(キーはこの端末にだけ保存)
    ========================================================= */
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-import { getFirestore, collection, doc, getDocs, getDoc, setDoc, deleteDoc, serverTimestamp }
+import { getFirestore, collection, doc, getDocs, getDoc, setDoc, deleteDoc, serverTimestamp, deleteField }
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
-import { getStorage, ref, uploadBytes, getDownloadURL, deleteObject }
+import { getStorage, ref, uploadBytes, getDownloadURL, deleteObject, getBlob, updateMetadata }
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-storage.js";
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, sendPasswordResetEmail, setPersistence, browserLocalPersistence }
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
@@ -282,6 +282,123 @@ const app = initializeApp(firebaseConfig);
 const db = getFirestore(app);
 const st = getStorage(app);
 const auth = getAuth(app);
+
+/* =========================================================
+   写真まわり(通信量を減らす仕組み)
+   ・保存時に長い辺320px・画質0.7のサムネイル(xxx_t.jpg)を同じフォルダに作る
+   ・Storageには cacheControl を付けて、スマホに1年間残す
+   ・写真を入れ替えるときは別のファイル名で保存し、古いものは消す
+   ・getDownloadURL の結果はスマホ(localStorage)に覚え、2回目からは取りに行かない
+   ・画面に近づいた写真だけ読む(IntersectionObserver)
+   ========================================================= */
+const PHOTO_CACHE = "public, max-age=31536000";
+const PHOTO_META = { contentType:"image/jpeg", cacheControl: PHOTO_CACHE };
+const thumbNameOf = path => path.replace(/(\.[^./]+)?$/, m => "_t" + (m || ".jpg"));
+// 名刺の表面/裏面の「元の写真」と「サムネイル」のパス
+function photoOf(c, side){
+  if(side==="back") return { full: c.backPath || "", thumb: c.backThumbPath || "", url: c.backPath ? "" : (c.backUrl || "") };
+  return { full: c.frontPath || "", thumb: c.frontThumbPath || c.thumbPath || "", url: c.frontPath ? "" : (c.frontUrl || "") };
+}
+const hasPhoto = (c, side="front") => { const p = photoOf(c, side); return !!(p.full || p.url); };
+// <img>の部品。サムネイルがあればそれを、なければ元の写真を読む(data-fb は読めなかった時の予備)
+function imgAttrs(p, preferFull){
+  if(!p.full && !p.url) return "";
+  if(!p.full) return `data-url="${esc(p.url)}"`;
+  const first = (!preferFull && p.thumb) ? p.thumb : p.full;
+  return `data-path="${esc(first)}" data-fb="${first===p.full ? "" : esc(p.full)}"`;
+}
+
+/* --- 写真アドレスの記憶(ログインしている人ごと) --- */
+const URLC = { uid:null, map:{}, pending:{}, fetched:0, t:0 };
+function urlCacheInit(uid){
+  let saved = null;
+  try{ saved = JSON.parse(localStorage.getItem("mc_photoUrls") || "null"); }catch{}
+  URLC.map = (saved && saved.uid === uid && saved.map) ? saved.map : {};
+  URLC.uid = uid; URLC.pending = {};
+  if(!(saved && saved.uid === uid)) urlCacheSave(true);
+}
+function urlCacheSave(now){
+  const w = () => { try{ localStorage.setItem("mc_photoUrls", JSON.stringify({ uid: URLC.uid, map: URLC.map })); }catch{} };
+  clearTimeout(URLC.t); if(now) w(); else URLC.t = setTimeout(w, 200);
+}
+// 画面を閉じる・アプリを切り替える瞬間にも、まだ保存していない分を書き込む
+addEventListener("pagehide", () => { if(URLC.uid) urlCacheSave(true); });
+document.addEventListener("visibilitychange", () => { if(document.visibilityState === "hidden" && URLC.uid) urlCacheSave(true); });
+function urlCacheClear(){
+  URLC.map = {}; URLC.pending = {}; URLC.uid = null; clearTimeout(URLC.t);
+  try{ localStorage.removeItem("mc_photoUrls"); }catch{}
+}
+function forgetUrl(path){ if(path && URLC.map[path]){ delete URLC.map[path]; urlCacheSave(); } }
+function getUrl(path, fresh){
+  if(!fresh && URLC.map[path]) return Promise.resolve(URLC.map[path]);
+  if(!fresh && URLC.pending[path]) return URLC.pending[path];
+  URLC.fetched++;
+  const pr = getDownloadURL(ref(st, path))
+    .then(u => { URLC.map[path] = u; urlCacheSave(); return u; })
+    .finally(() => { delete URLC.pending[path]; });
+  URLC.pending[path] = pr; return pr;
+}
+
+/* --- 画像の読み込み --- */
+function loadImg(img){
+  if(!img || img.dataset.state) return;
+  img.dataset.state = "loading";
+  if(img.dataset.url){ img.src = img.dataset.url; return; }
+  const path = img.dataset.path; if(!path) return;
+  getUrl(path).then(u => { if(img.dataset.path === path) img.src = u; })
+    .catch(() => imgFallback(img));
+}
+function imgFallback(img){
+  const fb = img.dataset.fb;
+  if(fb && fb !== img.dataset.path){ img.dataset.path = fb; img.dataset.fb = ""; img.dataset.retried = ""; img.dataset.state = ""; loadImg(img); }
+  else img.dataset.state = "err";
+}
+// 覚えていたアドレスで表示できなかったら、1回だけ取り直す → だめならサムネイル→元の写真に切り替え
+document.addEventListener("error", e => {
+  const img = e.target;
+  if(!(img instanceof HTMLImageElement) || !img.dataset.path || !img.getAttribute("src")) return;
+  const path = img.dataset.path;
+  if(!img.dataset.retried){
+    img.dataset.retried = "1"; forgetUrl(path);
+    getUrl(path, true).then(u => { if(img.dataset.path === path) img.src = u; }).catch(() => imgFallback(img));
+  } else imgFallback(img);
+}, true);
+// 画面に近づいた写真だけ読む
+function makeObserver(root){
+  return new IntersectionObserver(ents => ents.forEach(en => {
+    if(en.isIntersecting){ en.target._io && en.target._io.unobserve(en.target); loadImg(en.target); }
+  }), { root: root || null, rootMargin: "400px" });
+}
+let listIO = null, slideIO = null;
+function observeIn(container, io){
+  container.querySelectorAll("img.lz").forEach(i => { if(!i.dataset.state){ i._io = io; io.observe(i); } });
+}
+function loadAllIn(container){ container.querySelectorAll("img.lz").forEach(loadImg); }
+// 拡大表示(ここだけ元の写真を読む)
+function openZoom(p){
+  if(!p.full && !p.url) return;
+  const z = $("#zoomImg");
+  z.removeAttribute("src"); z.dataset.state = ""; z.dataset.retried = "";
+  // 読み込み中はサムネイル(覚えていれば)を先に出す
+  if(p.thumb && URLC.map[p.thumb]) z.src = URLC.map[p.thumb];
+  if(p.url){ z.dataset.path = ""; z.dataset.fb = ""; z.dataset.url = p.url; }
+  else { z.dataset.url = ""; z.dataset.path = p.full; z.dataset.fb = ""; }
+  $("#zoom").classList.remove("hidden");
+  if(p.url) z.src = p.url;
+  else getUrl(p.full).then(u => { if(z.dataset.path === p.full) z.src = u; }).catch(() => toast("写真を読み込めませんでした"));
+}
+// 写真をStorageに保存(元の写真＋サムネイル)。返り値 {full, thumb}
+async function putPhoto(dir, side, cv){
+  const full = `${dir}/${side}_${Date.now()}.jpg`, thumb = thumbNameOf(full);
+  await uploadBytes(ref(st, full), await toBlob(scaled(cv,1600)), PHOTO_META);
+  await uploadBytes(ref(st, thumb), await toBlob(scaled(cv,320), .7), PHOTO_META);
+  return { full, thumb };
+}
+async function removePhotos(paths){
+  for(const p of paths){ if(!p) continue; await deleteObject(ref(st, p)).catch(()=>{}); forgetUrl(p); }
+}
+// Storageの写真をキャンバスに(ログインした人の権限で読む)
+async function pathToCanvas(path, maxSide){ return fileToCanvas(await getBlob(ref(st, path)), maxSide); }
 
 /* ---------- 小物 ---------- */
 const $ = s => document.querySelector(s);
@@ -354,10 +471,12 @@ let started = false;
 onAuthStateChanged(auth, user => {
   $("#authWait").classList.add("hidden");
   if(user){
+    urlCacheInit(user.uid);   // 別のアカウントなら、覚えていたアドレスは消える
     $("#lock").classList.add("hidden");
     if(!started){ started = true; start(); }
   }else{
     started = false; cards = []; customers = null;
+    urlCacheClear();          // ログアウトしたら、覚えていた写真アドレスを消す
     try{ sessionStorage.removeItem("mc_customers"); }catch{}
     $("#list").innerHTML = "";
     $("#lock").classList.remove("hidden");
@@ -483,7 +602,7 @@ function render(){
       if(g !== last){ html += `<div class="sec-h" data-row="${esc(c._row)}">${esc(g)}</div>`; last = g; }
       const fu = c.followUp && c.followUp <= td;
       html += `<div class="row" data-id="${c.id}">
-        ${c.thumbUrl ? `<img class="th" loading="lazy" src="${esc(c.thumbUrl)}" alt="">` : `<div class="th"></div>`}
+        ${hasPhoto(c) ? `<img class="th lz" ${imgAttrs(photoOf(c,"front"))} alt="">` : `<div class="th"></div>`}
         <div class="info">
           <div class="nm">${esc(c.name || "(名前なし)")}<span class="kn">${esc(c.kana||"")}</span></div>
           <div class="co">${esc([c.company, c.title].filter(Boolean).join("　"))}</div>
@@ -498,10 +617,17 @@ function render(){
     }
     list.innerHTML = html;
   }
+  if(listIO) listIO.disconnect();
+  listIO = makeObserver(null); observeIn(list, listIO);
   document.documentElement.style.setProperty("--hh", $("#hdr").offsetHeight + "px");
   buildIndex($("#idx"), jumpList);
 }
-$("#list").addEventListener("click", e => { const r = e.target.closest(".row"); if(r) openDetail(r.dataset.id); });
+$("#list").addEventListener("click", e => {
+  const r = e.target.closest(".row"); if(!r) return;
+  // サムネイルをタップしたら大きい写真、それ以外は詳細
+  if(e.target.classList.contains("th") && e.target.tagName==="IMG"){ const c = cards.find(x=>x.id===r.dataset.id); if(c){ openZoom(photoOf(c,"front")); return; } }
+  openDetail(r.dataset.id);
+});
 
 /* ---------- 五十音インデックス(指でなぞってジャンプ) ---------- */
 function buildIndex(el, onJump){
@@ -550,13 +676,15 @@ function openSlider(startId){
   if(!view.length){ toast("表示する名刺がありません"); return; }
   const tr = $("#track");
   tr.innerHTML = view.map(c => `<div class="slide" data-id="${c.id}">
-      <div class="imgwrap" data-act="flip">${c.frontUrl ? `<img loading="lazy" src="${esc(c.frontUrl)}" data-front="${esc(c.frontUrl)}" data-back="${esc(c.backUrl||"")}" alt="">` : `<span class="noimg">画像なし</span>`}</div>
+      <div class="imgwrap" data-act="zoom">${hasPhoto(c) ? `<img class="lz" data-side="front" ${imgAttrs(photoOf(c,"front"))} alt="">` : `<span class="noimg">画像なし</span>`}</div>
       <div class="cap"><div class="n">${esc(c.name||"(名前なし)")}</div><div class="c">${esc([c.company,c.title].filter(Boolean).join("　"))}</div>
-      ${c.backUrl ? `<div class="hint">画像タップで裏面</div>` : ""}</div>
+      <div class="hint">画像タップで拡大${hasPhoto(c,"back") ? `　<button data-act="flip" style="background:#2a2d33;color:#fff;border:none;border-radius:12px;padding:4px 10px;font-size:12px">裏面を見る</button>` : ""}</div></div>
       <button class="open" data-act="open">詳細を見る</button>
     </div>`).join("");
   $("#slider").classList.remove("hidden");
   document.body.style.overflow = "hidden";
+  if(slideIO) slideIO.disconnect();
+  slideIO = makeObserver(tr); observeIn(tr, slideIO);
   const kanaMode = ["kana","company"].includes($("#fSort").value);
   const idx2 = $("#idx2");
   if(kanaMode){
@@ -584,9 +712,18 @@ $("#track").addEventListener("click", e => {
   const s = e.target.closest(".slide"); if(!s) return;
   const act = e.target.closest("[data-act]")?.dataset.act;
   if(act==="open") openDetail(s.dataset.id);
-  else if(act==="flip"){ const img = s.querySelector("img"); if(img && img.dataset.back){ img.src = img.src===img.dataset.back ? img.dataset.front : img.dataset.back; } }
+  else if(act==="zoom" || act==="flip"){
+    const c = cards.find(x=>x.id===s.dataset.id); const img = s.querySelector("img"); if(!c || !img) return;
+    if(act==="zoom"){ openZoom(photoOf(c, img.dataset.side||"front")); return; }
+    const side = img.dataset.side==="back" ? "front" : "back";
+    const p = photoOf(c, side), first = p.thumb || p.full;
+    img.dataset.side = side; img.dataset.state = ""; img.dataset.retried = "";
+    img.dataset.url = p.full ? "" : p.url; img.dataset.path = p.full ? first : ""; img.dataset.fb = (p.full && first!==p.full) ? p.full : "";
+    loadImg(img);
+    e.target.textContent = side==="back" ? "表面を見る" : "裏面を見る";
+  }
 });
-function closeSlider(){ $("#slider").classList.add("hidden"); document.body.style.overflow = ""; $("#track").innerHTML=""; }
+function closeSlider(){ $("#slider").classList.add("hidden"); document.body.style.overflow = ""; if(slideIO){ slideIO.disconnect(); slideIO = null; } $("#track").innerHTML=""; }
 $("#slClose").onclick = closeSlider;
 $("#btnSlide").onclick = () => openSlider();
 $("#fabSlide").onclick = () => openSlider();
@@ -604,8 +741,9 @@ function openDetail(id){
   const td = today();
   $("#detailBody").innerHTML = `
     <div class="sheet-h"><h2>名刺の詳細</h2><button class="btn sm" data-a="edit">✏️ 編集</button><button class="btn sm" data-a="close">✕</button></div>
-    <div class="dimg" id="dimg">${c.frontUrl ? `<img src="${esc(c.frontUrl)}" alt="" data-a="zoom">` : `<span style="color:var(--sub)">画像なし</span>`}
-      ${c.backUrl ? `<button class="flip" data-a="flip">裏面を見る</button>` : ""}</div>
+    <div class="dimg" id="dimg">${hasPhoto(c) ? `<img class="lz" data-side="front" ${imgAttrs(photoOf(c,"front"))} alt="" data-a="zoom">` : `<span style="color:var(--sub)">画像なし</span>`}
+      ${hasPhoto(c,"back") ? `<button class="flip" data-a="flip">裏面を見る</button>` : ""}</div>
+    ${hasPhoto(c) ? `<div style="font-size:11px;color:var(--sub);text-align:center;margin-top:4px">画像をタップすると大きく表示します</div>` : ""}
     <div class="dname">${esc(c.name||"(名前なし)")}</div>
     <div class="dkana">${esc(c.kana||"")}</div>
     <div class="dco">${esc(c.company||"")}${c.companyKana?`<span class="dkana">　${esc(c.companyKana)}</span>`:""}</div>
@@ -639,14 +777,23 @@ function openDetail(id){
     <div style="font-size:11px;color:var(--sub);margin-top:12px">登録: ${c.createdAt?.toDate ? c.createdAt.toDate().toLocaleString("ja-JP") : "-"}</div>
   `;
   const body = $("#detailBody");
+  loadAllIn(body);
   body.onclick = async e => {
     const cp = e.target.dataset.copy;
     if(cp){ try{ await navigator.clipboard.writeText(cp); toast("コピーしました"); }catch{ toast("コピーできませんでした"); } return; }
     const a = e.target.dataset.a; if(!a) return;
     if(a==="close") closeModal("#mDetail");
     if(a==="edit"){ closeModal("#mDetail"); openEdit(c.id); }
-    if(a==="zoom"){ $("#zoomImg").src = e.target.src; $("#zoom").classList.remove("hidden"); }
-    if(a==="flip"){ const img = $("#dimg img"); const back = img.src===c.backUrl; img.src = back ? c.frontUrl : c.backUrl; e.target.textContent = back ? "裏面を見る" : "表面を見る"; }
+    if(a==="zoom"){ openZoom(photoOf(c, e.target.dataset.side || "front")); }
+    if(a==="flip"){
+      const img = $("#dimg img"); if(!img) return;
+      const side = img.dataset.side==="back" ? "front" : "back";
+      const p = photoOf(c, side), first = p.thumb || p.full;
+      img.dataset.side = side; img.dataset.state = ""; img.dataset.retried = "";
+      img.dataset.url = p.full ? "" : p.url; img.dataset.path = p.full ? first : ""; img.dataset.fb = (p.full && first!==p.full) ? p.full : "";
+      loadImg(img);
+      e.target.textContent = side==="back" ? "表面を見る" : "裏面を見る";
+    }
     if(a==="vcf") downloadVcf(c);
     if(a==="sameco"){ closeModal("#mDetail"); closeSlider(); $("#q").value = c.company; $("#qClear").classList.remove("hidden"); render(); window.scrollTo(0,0); }
     if(a==="samecust"){ closeModal("#mDetail"); closeSlider(); $("#q").value = c.customerName; $("#qClear").classList.remove("hidden"); render(); window.scrollTo(0,0); }
@@ -659,7 +806,7 @@ function openDetail(id){
       if(!confirm(`「${c.name||c.company||"この名刺"}」を削除しますか?\n元に戻せません。`)) return;
       busy(true,"削除中…");
       try{
-        for(const p of [c.frontPath, c.thumbPath, c.backPath]) if(p) await deleteObject(ref(st, p)).catch(()=>{});
+        await removePhotos([c.frontPath, c.frontThumbPath, c.thumbPath, c.backPath, c.backThumbPath]);
         await deleteDoc(doc(db, COL_CARDS, c.id));
         cards = cards.filter(x => x.id!==c.id);
         closeModal("#mDetail"); if(!$("#slider").classList.contains("hidden")) closeSlider(); render(); toast("削除しました");
@@ -669,7 +816,7 @@ function openDetail(id){
   };
   openModal("#mDetail");
 }
-$("#zoomClose").onclick = () => $("#zoom").classList.add("hidden");
+$("#zoomClose").onclick = () => { $("#zoom").classList.add("hidden"); const z=$("#zoomImg"); z.removeAttribute("src"); z.dataset.path=""; z.dataset.url=""; };
 
 async function saveCardFields(id, fields){
   await setDoc(doc(db, COL_CARDS, id), { ...fields, updatedAt: serverTimestamp() }, { merge:true });
@@ -766,17 +913,20 @@ let edit = null; // { id, isNew, front:{cv,changed}, back:{cv,changed}, data }
 
 function openEdit(id, keepCount){
   const c = id ? cards.find(x=>x.id===id) : null;
-  edit = { id: c ? c.id : doc(collection(db, COL_CARDS)).id, isNew: !c, front:{ cv:null, url:c?.frontUrl||"", changed:false }, back:{ cv:null, url:c?.backUrl||"", changed:false },
+  const slot = side => { const p = c ? photoOf(c, side) : { full:"", thumb:"", url:"" }; return { cv:null, path:p.full, thumb:p.thumb, url:p.url, changed:false }; };
+  edit = { id: c ? c.id : doc(collection(db, COL_CARDS)).id, isNew: !c, front: slot("front"), back: slot("back"),
     data: c ? { ...c } : { exchangedAt: today(), owner: LS.get("lastOwner", settings.owners[0]||""), category: LS.get("lastCat",""), importance: 0 }, keepCount: keepCount||0 };
   renderEdit();
   openModal("#mEdit");
 }
 function slotHTML(side){
-  const s = edit[side]; const src = s.cv ? s.cv.toDataURL("image/jpeg",.7) : s.url;
+  const s = edit[side];
+  const src = s.cv ? s.cv.toDataURL("image/jpeg",.7) : "";
+  const stored = !s.cv && (s.path || s.url);
   return `<div class="slot" id="slot-${side}">
-    ${src ? `<img src="${esc(src)}" alt="">` : `<div>📷<br>${side==="front"?"表面を撮影 / 選択":"裏面(任意)"}</div>`}
+    ${src ? `<img src="${esc(src)}" alt="">` : stored ? `<img class="lz" ${imgAttrs({ full:s.path, thumb:s.thumb, url:s.url })} alt="">` : `<div>📷<br>${side==="front"?"表面を撮影 / 選択":"裏面(任意)"}</div>`}
     <input type="file" accept="image/*" data-side="${side}">
-    ${src ? `<div class="ctl"><button data-rot="${side}">↻ 回転</button>${side==="back"?`<button data-rm="back">✕</button>`:""}</div>` : ""}
+    ${(src || stored) ? `<div class="ctl"><button data-rot="${side}">↻ 回転</button>${side==="back"?`<button data-rm="back">✕</button>`:""}</div>` : ""}
   </div>`;
 }
 function renderEdit(){
@@ -815,6 +965,7 @@ function renderEdit(){
       <button class="btn pri" data-a="save">保存</button>
     </div>`;
   bindEdit();
+  loadAllIn($("#editBody"));
   checkDup();
 }
 function readForm(){
@@ -840,9 +991,9 @@ function bindEdit(){
   body.onclick = async e => {
     const t = e.target;
     if(t.dataset.rot){ e.preventDefault(); readForm(); const s = edit[t.dataset.rot];
-      if(!s.cv && s.url){ busy(true,"画像を準備中…"); try{ const blob = await (await fetch(s.url)).blob(); s.cv = await fileToCanvas(blob); }catch{ busy(false); alert("この画像は回転できません(撮り直してください)"); return; } busy(false); }
+      if(!s.cv && (s.path || s.url)){ busy(true,"画像を準備中…"); try{ s.cv = s.path ? await pathToCanvas(s.path) : await fileToCanvas(await (await fetch(s.url)).blob()); }catch{ busy(false); alert("この画像は回転できません(撮り直してください)"); return; } busy(false); }
       if(s.cv){ s.cv = rotateCanvas(s.cv); s.changed = true; renderEdit(); } return; }
-    if(t.dataset.rm){ e.preventDefault(); readForm(); edit.back = { cv:null, url:"", changed:true, removed:true }; renderEdit(); return; }
+    if(t.dataset.rm){ e.preventDefault(); readForm(); edit.back = { cv:null, path:"", thumb:"", url:"", changed:true, removed:true }; renderEdit(); return; }
     if(t.dataset.imp!==undefined){ edit.data.importance = +t.dataset.imp; body.querySelectorAll("#impIn button").forEach(b=>b.classList.toggle("on", b===t)); return; }
     const a = t.dataset.a; if(!a) return;
     if(a==="cancel"){ if(confirm("入力内容を破棄して閉じますか?")) closeModal("#mEdit"); }
@@ -880,7 +1031,7 @@ function checkDup(){
   w.innerHTML = hits.length ? `<div class="warn">⚠️ 似た名刺が登録済みです:${hits.slice(0,3).map(c=>esc(`${c.name||""}(${c.company||""}・${c.exchangedAt||"日付なし"})`)).join("、")}<br>役職変更などで新しい名刺なら、そのまま保存してOKです。</div>` : "";
 }
 async function runOCR(){
-  if(!edit.front.cv && !edit.front.url){ toast("先に表面の画像を入れてください"); return; }
+  if(!edit.front.cv && !edit.front.path && !edit.front.url){ toast("先に表面の画像を入れてください"); return; }
   readForm();
   busy(true,"🤖 名刺を読み取り中…(数秒〜十数秒)");
   try{
@@ -888,6 +1039,7 @@ async function runOCR(){
     for(const side of ["front","back"]){
       const s = edit[side];
       if(s.cv) cvs.push(s.cv);
+      else if(s.path) cvs.push(await pathToCanvas(s.path));
       else if(s.url){ const blob = await (await fetch(s.url)).blob(); cvs.push(await fileToCanvas(blob)); }
     }
     const r = await geminiOCR(cvs);
@@ -906,7 +1058,7 @@ async function runOCR(){
 }
 async function saveEdit(next){
   const d = readForm();
-  if(!d.name && !d.company && !edit.front.cv && !edit.front.url){ alert("氏名・会社名・画像のどれかは入れてください"); return; }
+  if(!d.name && !d.company && !edit.front.cv && !edit.front.path && !edit.front.url){ alert("氏名・会社名・画像のどれかは入れてください"); return; }
   busy(true,"保存中…");
   try{
     const id = edit.id; const out = {};
@@ -914,24 +1066,29 @@ async function saveEdit(next){
       "category","owner","exchangedAt","place","customerName","customerId","followUp","memo"]) out[k] = d[k] || "";
     out.kana = toHira(out.kana); out.companyKana = toHira(out.companyKana);
     out.tags = d.tags || []; out.importance = d.importance || 0;
+    const prev = cards.find(c=>c.id===id) || {};
+    const oldFiles = [], dropKeys = [];   // 保存が終わってから消す古い写真 / データから消す項目
+    const drop = (...keys) => keys.forEach(k => { out[k] = deleteField(); dropKeys.push(k); });
     if(edit.front.changed && edit.front.cv){
-      const fp = `meishi/${id}/front.jpg`, tp = `meishi/${id}/thumb.jpg`;
-      await uploadBytes(ref(st, fp), await toBlob(scaled(edit.front.cv,1600)), { contentType:"image/jpeg" });
-      await uploadBytes(ref(st, tp), await toBlob(scaled(edit.front.cv,360),.7), { contentType:"image/jpeg" });
-      out.frontPath = fp; out.thumbPath = tp;
-      out.frontUrl = await getDownloadURL(ref(st, fp)); out.thumbUrl = await getDownloadURL(ref(st, tp));
+      const r = await putPhoto(`meishi/${id}`, "front", edit.front.cv);   // 毎回新しいファイル名
+      out.frontPath = r.full; out.frontThumbPath = r.thumb;
+      oldFiles.push(prev.frontPath, prev.frontThumbPath, prev.thumbPath);
+      drop("thumbPath", "frontUrl", "thumbUrl");
     }
     if(edit.back.changed){
-      const bp = `meishi/${id}/back.jpg`;
       if(edit.back.cv){
-        await uploadBytes(ref(st, bp), await toBlob(scaled(edit.back.cv,1600)), { contentType:"image/jpeg" });
-        out.backPath = bp; out.backUrl = await getDownloadURL(ref(st, bp));
-      } else if(edit.back.removed){ await deleteObject(ref(st, bp)).catch(()=>{}); out.backPath = ""; out.backUrl = ""; }
+        const r = await putPhoto(`meishi/${id}`, "back", edit.back.cv);
+        out.backPath = r.full; out.backThumbPath = r.thumb;
+      } else if(edit.back.removed){ out.backPath = ""; out.backThumbPath = ""; }
+      oldFiles.push(prev.backPath, prev.backThumbPath);
+      drop("backUrl");
     }
     if(edit.isNew) out.createdAt = serverTimestamp();
     out.updatedAt = serverTimestamp();
     await setDoc(doc(db, COL_CARDS, id), out, { merge:true });
+    await removePhotos(oldFiles.filter(p => p && p !== out.frontPath && p !== out.backPath));
     const local = { ...(cards.find(c=>c.id===id)||{ id }), ...out };
+    for(const k of dropKeys) delete local[k];
     if(edit.isNew) local.createdAt = { toDate: () => new Date() };
     delete local._s;
     cards = cards.filter(c=>c.id!==id).concat(local);
@@ -965,10 +1122,15 @@ function openSettings(){
     <div class="set-sec"><h3>書き出し(バックアップ)</h3>
       <p>Excelで開けるCSVと、全データのバックアップ(JSON)を保存できます。</p>
       <div class="btns"><button class="btn sm" data-a="csv">📊 CSV(Excel用)</button><button class="btn sm" data-a="json">💾 JSON</button><button class="btn sm" data-a="vcfall">📱 表示中を連絡先(vcf)</button></div></div>
+    <div class="set-sec"><h3>🖼 写真の最適化(管理者用)</h3>
+      <p>登録済みの写真に、①スマホに残す設定を付け直し、②小さい写真(サムネイル)がなければ作ります。何回押しても大丈夫です。写真が多いと数分かかるので、Wi-Fiの所で実行してください。</p>
+      <div class="btns"><button class="btn sm pri" data-a="optimize" id="optBtn">写真の最適化</button></div>
+      <p id="optMsg"></p>
+      <p>写真アドレス:この端末で覚えている ${Object.keys(URLC.map).length}件 / 今回起動してから取りに行った ${URLC.fetched}回</p></div>
     <div class="set-sec"><h3>その他</h3>
       <p>ログイン中: ${esc(auth.currentUser?.email || "")}</p>
       <div class="btns"><button class="btn sm" data-a="logout">🚪 ログアウト</button></div>
-      <p>登録 ${cards.length}件 / 画像あり ${cards.filter(c=>c.frontUrl).length}件</p></div>`;
+      <p>登録 ${cards.length}件 / 画像あり ${cards.filter(c=>hasPhoto(c)).length}件</p></div>`;
   $("#setBody").onclick = async e => {
     const t = e.target;
     if(t.dataset.del){ const arr = t.dataset.del==="cat" ? settings.categories : settings.owners; if(!confirm(`「${arr[+t.dataset.i]}」を一覧から外しますか?(登録済みの名刺はそのまま)`)) return; arr.splice(+t.dataset.i,1); await saveSettings(); fillFilterOptions(); openSettings(); return; }
@@ -992,6 +1154,7 @@ function openSettings(){
     if(a==="csv") exportCSV();
     if(a==="json") dl(new Blob([JSON.stringify(cards.map(({_s,_row,...c})=>({...c, createdAt: c.createdAt?.toDate?.()?.toISOString?.()||"", updatedAt: c.updatedAt?.toDate?.()?.toISOString?.()||""})),null,2)],{type:"application/json"}), `名刺バックアップ_${today()}.json`);
     if(a==="vcfall"){ if(!view.length) return; dl(new Blob([view.map(vcfText).join("\r\n")],{type:"text/vcard"}), `名刺_${view.length}件.vcf`); }
+    if(a==="optimize") optimizePhotos();
     if(a==="logout"){ if(!confirm("ログアウトしますか?")) return; closeModal("#mSet"); await signOut(auth); }
   };
   openModal("#mSet");
@@ -1013,6 +1176,60 @@ function exportCSV(){
   dl(new Blob(["﻿"+rows.join("\r\n")],{type:"text/csv"}), `名刺一覧_${today()}.csv`);
 }
 $("#btnSet").onclick = openSettings;
+
+/* ---------- 写真の最適化(登録済みの写真) ---------- */
+let optimizing = false;
+async function optimizePhotos(){
+  if(optimizing) return;
+  const jobs = [];
+  for(const c of cards) for(const side of ["front","back"]){ const p = side==="front" ? c.frontPath : c.backPath; if(p) jobs.push({ c, side, path:p }); }
+  const msg = t => { const m = $("#optMsg"); if(m) m.textContent = t; };
+  if(!jobs.length){ msg("最適化する写真がありません"); return; }
+  if(!confirm(`登録済みの写真 ${jobs.length}枚を最適化します。よろしいですか?`)) return;
+  optimizing = true; const btn = $("#optBtn"); if(btn) btn.disabled = true;
+  let done = 0, made = 0, already = 0, failed = 0; let firstErr = "";
+  msg(`0 / ${jobs.length}枚`);
+  for(const j of jobs){
+    const tKey = j.side==="front" ? "frontThumbPath" : "backThumbPath";
+    try{
+      // (1) 元の写真に cacheControl を付け直す
+      await updateMetadata(ref(st, j.path), { cacheControl: PHOTO_CACHE });
+      // (2) サムネイル(_t)があるか
+      let t = j.c[tKey] || "";
+      if(t){
+        try{ await updateMetadata(ref(st, t), { cacheControl: PHOTO_CACHE }); already++; }
+        catch(e){ if(e.code === "storage/object-not-found") t = ""; else throw e; }
+      }
+      if(!t){
+        const cv = await pathToCanvas(j.path, 320);
+        const tp = thumbNameOf(j.path);
+        await uploadBytes(ref(st, tp), await toBlob(cv, .7), PHOTO_META);
+        const upd = { [tKey]: tp, updatedAt: serverTimestamp() };
+        const legacy = j.side==="front" ? j.c.thumbPath : "";
+        if(j.side==="front"){ upd.thumbPath = deleteField(); upd.thumbUrl = deleteField(); }
+        await setDoc(doc(db, COL_CARDS, j.c.id), upd, { merge:true });
+        j.c[tKey] = tp; if(j.side==="front"){ delete j.c.thumbPath; delete j.c.thumbUrl; }
+        if(legacy && legacy !== tp) await removePhotos([legacy]);   // 古い形式の小さい画像(thumb.jpg)は片付ける
+        made++;
+      }
+    }catch(e){
+      failed++; if(!firstErr) firstErr = e.code || e.message || String(e);
+      console.error("写真の最適化に失敗", j.path, e);
+    }
+    done++; msg(`${done} / ${jobs.length}枚`);
+  }
+  // データ側に残っている写真の直接アドレスは使わないので片付ける(パスがある名刺だけ)
+  for(const c of cards){
+    const upd = {};
+    if(c.frontPath && (c.frontUrl || c.thumbUrl)){ upd.frontUrl = deleteField(); upd.thumbUrl = deleteField(); }
+    if(c.backPath && c.backUrl){ upd.backUrl = deleteField(); }
+    if(Object.keys(upd).length){ try{ await setDoc(doc(db, COL_CARDS, c.id), upd, { merge:true }); delete c.frontUrl; delete c.thumbUrl; delete c.backUrl; }catch(e){ console.error(e); } }
+  }
+  optimizing = false; if(btn) btn.disabled = false;
+  msg(`完了:${jobs.length}枚中、サムネイルを作成 ${made}枚 / 作成済み ${already}枚 / できなかった ${failed}枚` +
+      (failed ? `(できなかった写真は元の写真のまま表示されます。原因:${firstErr})` : ""));
+  render();
+}
 
 /* ---------- 起動 ---------- */
 function start(){
